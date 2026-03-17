@@ -1,0 +1,966 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Dusk Divide</title>
+  <meta name="description" content="Split falling bricks to build balanced towers in this hypnotic hyper-casual game.">
+  <meta property="og:title" content="Dusk Divide">
+  <meta property="og:description" content="One tap splits a falling brick into two towers. Keep them balanced or they'll collapse.">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #1a0a2e;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      min-height: 100vh;
+      overflow: hidden;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      touch-action: none;
+    }
+    #gameWrapper {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: calc(100vh - 60px);
+      max-height: 750px;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #adBanner {
+      width: 100%;
+      max-width: 420px;
+      height: 60px;
+      background: #0d0020;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #555;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+<div id="gameWrapper"><canvas id="c"></canvas></div>
+<div id="adBanner">
+  <!-- AdSense anchor unit -->
+</div>
+<script>
+// ─── CANVAS SETUP ───────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, DPR;
+
+function resize() {
+  const wrapper = document.getElementById('gameWrapper');
+  DPR = window.devicePixelRatio || 1;
+  W = wrapper.clientWidth;
+  H = wrapper.clientHeight;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', () => { resize(); });
+resize();
+
+// ─── CONSTANTS ───────────────────────────────────────────────────────────────
+const BRICK_H = 28;
+const TOWER_X_LEFT = 0;        // left tower renders from x=0 to W/2-4
+const TOWER_X_RIGHT_START = 0; // dynamic
+const VISIBLE_BRICKS = 6;
+const SPLIT_PERFECT_LOW = 0.46;
+const SPLIT_PERFECT_HIGH = 0.54;
+const COMBO_STEPS = [1,2,3,5,10];
+const PHASE_MILESTONES = [25, 50, 100];
+
+// ─── CHALLENGE URL PARAMS ────────────────────────────────────────────────────
+const urlParams = new URLSearchParams(location.search);
+const challengeScore = parseInt(urlParams.get('challenge')) || 0;
+const challengeSplits = parseInt(urlParams.get('splits')) || 0;
+const challengeCombo = parseInt(urlParams.get('combo')) || 0;
+
+// ─── STATE ───────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score, bestScore, towerLeft, towerRight, brick, particles;
+let combo, comboIdx, perfectSplits, totalSplits, splitSum;
+let shakeFrames, shakeMag;
+let deathTimer, autoRestartTimer;
+let phaseShown;
+let skyT; // 0→1 sky gradient progress
+let scoreAnimY, scoreAnimScale;
+let deathBricks = [];
+let comboShards = [];
+let crownParticles = [];
+let vignetteAlpha = 0;
+
+function initGame() {
+  score = 0;
+  towerLeft  = { height: 0, bricks: [] };  // bricks: array of widths (last 6)
+  towerRight = { height: 0, bricks: [] };
+  combo = 0; comboIdx = 0;
+  perfectSplits = 0; totalSplits = 0; splitSum = 0;
+  particles = [];
+  comboShards = [];
+  crownParticles = [];
+  deathBricks = [];
+  shakeFrames = 0; shakeMag = 0;
+  deathTimer = 0; autoRestartTimer = 0;
+  phaseShown = {};
+  skyT = 0;
+  scoreAnimY = 0; scoreAnimScale = 1;
+  vignetteAlpha = 0;
+  spawnBrick();
+}
+
+// ─── BRICK FACTORY ────────────────────────────────────────────────────────────
+function getBrickParams() {
+  // random width based on score phase
+  let minW = 80, maxW = 180;
+  if (score >= 11) { minW = 40; maxW = 200; }
+
+  const w = minW + Math.random() * (maxW - minW);
+
+  // skewed entry offset after score 26
+  let startX = W / 2 - w / 2;
+  if (score >= 26) {
+    const skew = (Math.random() - 0.5) * (W * 0.35);
+    startX = Math.max(10, Math.min(W - w - 10, W / 2 - w / 2 + skew));
+  }
+
+  const isGhost = score >= 51 && (Math.floor(score / 1) % 5 === 0);
+  const isCracked = score >= 81;
+  const fallSpeed = 1.2 + score * 0.028;
+
+  return { x: startX, y: -BRICK_H, w, h: BRICK_H, speed: Math.min(fallSpeed, 6),
+           isGhost, isCracked, ghostTimer: 0, alpha: 1 };
+}
+
+function spawnBrick() {
+  brick = getBrickParams();
+  brick.active = true;
+}
+
+// ─── PARTICLES ────────────────────────────────────────────────────────────────
+function emitParticles(x, y, side, count) {
+  for (let i = 0; i < count; i++) {
+    const angle = -Math.PI + Math.random() * Math.PI * 2;
+    const speed = 1.5 + Math.random() * 3;
+    const hue = side === 'left'
+      ? 25 + Math.random() * 30   // ember orange
+      : 270 + Math.random() * 40; // violet
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 1,
+      alpha: 1,
+      hue,
+      size: 3 + Math.random() * 3
+    });
+  }
+}
+
+function emitCrown(cx, y) {
+  for (let i = 0; i < 10; i++) {
+    const angle = -Math.PI - Math.random() * Math.PI;
+    const speed = 2 + Math.random() * 3;
+    crownParticles.push({
+      x: cx, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      alpha: 1,
+      size: 4 + Math.random() * 3
+    });
+  }
+}
+
+function emitComboShards(x, y, comboVal) {
+  for (let i = 0; i < 8; i++) {
+    comboShards.push({
+      x: x + (Math.random() - 0.5) * 60,
+      y,
+      vx: (Math.random() - 0.5) * 3,
+      vy: -2 - Math.random() * 2,
+      alpha: 1,
+      text: '×' + comboVal
+    });
+  }
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vy += 0.3; p.alpha -= 0.04;
+    if (p.alpha <= 0) particles.splice(i, 1);
+  }
+  for (let i = crownParticles.length - 1; i >= 0; i--) {
+    const p = crownParticles[i];
+    p.x += p.vx; p.y += p.vy; p.vy += 0.25; p.alpha -= 0.035;
+    if (p.alpha <= 0) crownParticles.splice(i, 1);
+  }
+  for (let i = comboShards.length - 1; i >= 0; i--) {
+    const p = comboShards[i];
+    p.x += p.vx; p.y += p.vy; p.alpha -= 0.03;
+    if (p.alpha <= 0) comboShards.splice(i, 1);
+  }
+}
+
+// ─── SPLIT LOGIC ─────────────────────────────────────────────────────────────
+let splitFlash = 0;  // frames of white flash
+let splitCrack = null; // { x, y, progress }
+let fragmentL = null, fragmentR = null; // { x, y, w, tx, ty, t, side, hue }
+
+function doSplit() {
+  if (!brick || !brick.active) return;
+
+  const splitX = brick.x + brick.w / 2;
+  const leftW  = splitX - brick.x;          // left fragment width (brick.x to splitX)
+  const rightW = brick.w - leftW;           // right fragment width
+  const ratio  = leftW / brick.w;
+
+  // cracked brick: if tap outside center 20% zone, one side is 0
+  let effectiveLeftW  = leftW;
+  let effectiveRightW = rightW;
+  if (brick.isCracked) {
+    const dev = Math.abs(ratio - 0.5);
+    if (dev > 0.35) {
+      // shatter: the smaller piece crumbles
+      if (ratio < 0.5) effectiveLeftW = 0;
+      else effectiveRightW = 0;
+    }
+  }
+
+  totalSplits++;
+  const pct = effectiveLeftW / (effectiveLeftW + effectiveRightW || 1);
+  splitSum += pct;
+  const isPerfect = ratio >= SPLIT_PERFECT_LOW && ratio <= SPLIT_PERFECT_HIGH;
+
+  // scoring
+  const basePoints = Math.round(50 + (1 - Math.abs(ratio - 0.5) * 2) * 50); // 50-100
+  const mult = COMBO_STEPS[Math.min(comboIdx, COMBO_STEPS.length - 1)];
+
+  if (isPerfect) {
+    perfectSplits++;
+    combo++;
+    comboIdx = Math.min(comboIdx + 1, COMBO_STEPS.length - 1);
+    score += basePoints * mult;
+    splitFlash = 2;
+    // gold burst
+    emitParticles(splitX, brick.y + BRICK_H / 2, 'left', 6);
+    emitParticles(splitX, brick.y + BRICK_H / 2, 'right', 6);
+    // crown on both towers
+    emitCrown(W / 4, getTowerTopY('left'));
+    emitCrown(W * 3 / 4, getTowerTopY('right'));
+  } else {
+    // break combo — shards
+    if (combo > 0) {
+      emitComboShards(W / 2, H / 2 - 60, COMBO_STEPS[comboIdx]);
+    }
+    combo = 0; comboIdx = 0;
+    score += basePoints;
+  }
+
+  // update towers
+  towerLeft.height  += Math.round(effectiveLeftW / 10);
+  towerRight.height += Math.round(effectiveRightW / 10);
+  towerLeft.bricks.push(effectiveLeftW);
+  towerRight.bricks.push(effectiveRightW);
+  if (towerLeft.bricks.length  > VISIBLE_BRICKS) towerLeft.bricks.shift();
+  if (towerRight.bricks.length > VISIBLE_BRICKS) towerRight.bricks.shift();
+
+  // particles on landing
+  emitParticles(W / 4, getTowerTopY('left') + 10, 'left', 7);
+  emitParticles(W * 3 / 4, getTowerTopY('right') + 10, 'right', 7);
+
+  // balance check
+  const diff = Math.abs(towerLeft.height - towerRight.height);
+  if (diff >= 3) {
+    triggerDeath();
+    return;
+  }
+
+  // crack animation
+  splitCrack = { x: splitX, y: brick.y, progress: 0 };
+
+  // fragment arcs
+  const bY = brick.y;
+  const bH = BRICK_H;
+  fragmentL = {
+    x: brick.x, y: bY, w: effectiveLeftW, h: bH,
+    tx: 0, ty: getTowerTopY('left'),
+    t: 0, side: 'left',
+    hue: 30 + Math.random() * 20
+  };
+  fragmentR = {
+    x: splitX, y: bY, w: effectiveRightW, h: bH,
+    tx: W / 2, ty: getTowerTopY('right'),
+    t: 0, side: 'right',
+    hue: 270 + Math.random() * 30
+  };
+
+  brick.active = false;
+  skyT = Math.min(1, score / 100);
+}
+
+function getTowerTopY(side) {
+  return H - 80 - (side === 'left' ? towerLeft.bricks.length : towerRight.bricks.length) * BRICK_H;
+}
+
+// ─── DEATH ───────────────────────────────────────────────────────────────────
+function triggerDeath() {
+  state = 'gameover';
+  brick = null;
+  fragmentL = null; fragmentR = null;
+
+  // scatter taller tower bricks
+  const tall = towerLeft.height > towerRight.height ? towerLeft : towerRight;
+  const side = towerLeft.height > towerRight.height ? 'left' : 'right';
+  const baseX = side === 'left' ? W / 4 : W * 3 / 4;
+  tall.bricks.forEach((bw, i) => {
+    const angle = -Math.PI / 2 + (Math.random() - 0.5) * Math.PI;
+    const spd = 4 + Math.random() * 5;
+    deathBricks.push({
+      x: baseX - bw / 2,
+      y: H - 80 - i * BRICK_H,
+      w: bw, h: BRICK_H,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd - 3,
+      alpha: 1,
+      hue: side === 'left' ? 35 : 280
+    });
+  });
+
+  deathTimer = 0;
+  autoRestartTimer = 0;
+  shakeFrames = 20; shakeMag = 10;
+
+  // save high score
+  bestScore = Math.max(score, bestScore || 0);
+  localStorage.setItem('duskDivide_best', bestScore);
+  localStorage.setItem('duskDivide_bestPerfect', Math.max(perfectSplits, parseInt(localStorage.getItem('duskDivide_bestPerfect') || 0)));
+  localStorage.setItem('duskDivide_bestCombo', Math.max(COMBO_STEPS[comboIdx], parseInt(localStorage.getItem('duskDivide_bestCombo') || 0)));
+}
+
+// ─── DRAWING HELPERS ─────────────────────────────────────────────────────────
+function drawSky() {
+  // t=0: gold/amber → t=0.5: sunset pink → t=1: deep violet
+  const t = skyT;
+  const stops = [
+    { t: 0,   top: [255,179,71],  bot: [229,93,135] },
+    { t: 0.5, top: [229,93,135],  bot: [92,37,141] },
+    { t: 1,   top: [20,5,50],     bot: [10,2,30] }
+  ];
+
+  function lerpColor(a, b, f) {
+    return [a[0]+(b[0]-a[0])*f, a[1]+(b[1]-a[1])*f, a[2]+(b[2]-a[2])*f];
+  }
+
+  let topColor, botColor;
+  if (t <= 0.5) {
+    const f = t / 0.5;
+    topColor = lerpColor(stops[0].top, stops[1].top, f);
+    botColor  = lerpColor(stops[0].bot, stops[1].bot, f);
+  } else {
+    const f = (t - 0.5) / 0.5;
+    topColor = lerpColor(stops[1].top, stops[2].top, f);
+    botColor  = lerpColor(stops[1].bot, stops[2].bot, f);
+  }
+
+  // override to deep indigo on death
+  if (state === 'gameover' && deathTimer > 400) {
+    topColor = lerpColor(topColor, [10,2,40], Math.min(1, (deathTimer - 400) / 300));
+    botColor  = lerpColor(botColor, [5,1,25], Math.min(1, (deathTimer - 400) / 300));
+  }
+
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, `rgb(${topColor.map(Math.round).join(',')})`);
+  grad.addColorStop(1, `rgb(${botColor.map(Math.round).join(',')})`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawTower(side) {
+  const tower = side === 'left' ? towerLeft : towerRight;
+  const bricks = tower.bricks;
+  const centerX = side === 'left' ? W / 4 : W * 3 / 4;
+
+  bricks.forEach((bw, i) => {
+    if (bw <= 0) return;
+    const bx = centerX - bw / 2;
+    const by = H - 80 - (i + 1) * BRICK_H;
+    const hue = side === 'left' ? 30 + i * 5 : 270 + i * 5;
+
+    ctx.save();
+    ctx.fillStyle = `hsl(${hue}, 80%, 55%)`;
+    ctx.shadowColor = `hsl(${hue}, 90%, 70%)`;
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, BRICK_H - 2, 4);
+    ctx.fill();
+    ctx.restore();
+
+    // mortar line
+    ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(bx, by + BRICK_H - 2);
+    ctx.lineTo(bx + bw, by + BRICK_H - 2);
+    ctx.stroke();
+  });
+
+  // floor/base
+  ctx.fillStyle = side === 'left' ? 'rgba(255,150,50,0.3)' : 'rgba(180,100,255,0.3)';
+  ctx.fillRect(centerX - W * 0.22, H - 82, W * 0.44, 4);
+}
+
+function drawBalanceBeam() {
+  const diff = Math.abs(towerLeft.height - towerRight.height);
+  const leftY  = getTowerTopY('left');
+  const rightY = getTowerTopY('right');
+  const midY   = (leftY + rightY) / 2;
+
+  let hue, pulse;
+  if (diff <= 1) { hue = 120; pulse = 0.5; vignetteAlpha = 0; }
+  else if (diff === 2) { hue = 45; pulse = 1.5; vignetteAlpha = 0; }
+  else { hue = 0; pulse = 3; vignetteAlpha = Math.min(0.4, vignetteAlpha + 0.02); }
+
+  const glow = 3 + Math.sin(Date.now() / 1000 * pulse * Math.PI) * 2;
+
+  ctx.save();
+  ctx.strokeStyle = `hsl(${hue}, 90%, 60%)`;
+  ctx.lineWidth = 2 + glow * 0.5;
+  ctx.shadowColor = `hsl(${hue}, 100%, 70%)`;
+  ctx.shadowBlur = glow * 3;
+  ctx.beginPath();
+  ctx.moveTo(20, leftY);
+  ctx.lineTo(W - 20, rightY);
+  ctx.stroke();
+
+  // pivot dot
+  ctx.fillStyle = `hsl(${hue}, 90%, 70%)`;
+  ctx.beginPath();
+  ctx.arc(W / 2, midY, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // beam shake for diff >= 3
+  if (diff >= 3) {
+    shakeFrames = Math.max(shakeFrames, 4); shakeMag = Math.max(shakeMag, 3);
+  }
+
+  // vignette
+  if (vignetteAlpha > 0) {
+    const vg = ctx.createRadialGradient(W/2, H/2, H*0.3, W/2, H/2, H*0.85);
+    vg.addColorStop(0, 'rgba(200,0,0,0)');
+    vg.addColorStop(1, `rgba(200,0,0,${vignetteAlpha})`);
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+function drawBrick() {
+  if (!brick || !brick.active) return;
+
+  // ghost fade
+  if (brick.isGhost) {
+    brick.ghostTimer++;
+    if (brick.ghostTimer > 30 && brick.ghostTimer < 60) {
+      brick.alpha = Math.max(0.15, 1 - (brick.ghostTimer - 30) / 20);
+    } else if (brick.ghostTimer >= 60) {
+      brick.alpha = Math.min(1, 0.15 + (brick.ghostTimer - 60) / 20);
+    }
+  }
+
+  ctx.save();
+  ctx.globalAlpha = brick.alpha;
+
+  // main gradient
+  const grad = ctx.createLinearGradient(brick.x, 0, brick.x + brick.w, 0);
+  grad.addColorStop(0, 'hsl(35,85%,60%)');
+  grad.addColorStop(0.5, 'hsl(15,80%,65%)');
+  grad.addColorStop(1, 'hsl(290,75%,60%)');
+  ctx.fillStyle = grad;
+  ctx.shadowColor = 'rgba(255,200,100,0.5)';
+  ctx.shadowBlur = 10;
+  ctx.beginPath();
+  ctx.roundRect(brick.x, brick.y, brick.w, brick.h - 2, 5);
+  ctx.fill();
+
+  // cracked texture overlay
+  if (brick.isCracked) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+    ctx.lineWidth = 1;
+    const cx = brick.x + brick.w / 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, brick.y);
+    ctx.lineTo(cx - 4, brick.y + 9);
+    ctx.lineTo(cx + 3, brick.y + 18);
+    ctx.lineTo(cx, brick.y + brick.h);
+    ctx.stroke();
+  }
+
+  // center guideline (faint)
+  ctx.globalAlpha *= 0.35;
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 4]);
+  ctx.beginPath();
+  ctx.moveTo(brick.x + brick.w / 2, brick.y);
+  ctx.lineTo(brick.x + brick.w / 2, brick.y + brick.h);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.restore();
+}
+
+function drawFragments() {
+  [fragmentL, fragmentR].forEach(f => {
+    if (!f) return;
+    f.t += 0.07;
+    if (f.t >= 1) { f.done = true; return; }
+
+    // parabolic arc
+    const ease = 1 - Math.pow(1 - f.t, 2);
+    const arcX = f.x + (f.tx - f.x) * ease;
+    const arcY = f.y + (f.ty - f.y) * ease - Math.sin(f.t * Math.PI) * 60;
+
+    const scaleX = f.t < 0.15 ? 1 + f.t * 1.5 : f.t < 0.3 ? 1.2 - (f.t - 0.15) * 2 : 1;
+    const scaleY = 3 - scaleX;
+
+    ctx.save();
+    ctx.globalAlpha = 1 - f.t * 0.3;
+    ctx.translate(arcX + f.w / 2, arcY + f.h / 2);
+    ctx.scale(scaleX, scaleY);
+    ctx.fillStyle = `hsl(${f.hue}, 80%, 58%)`;
+    ctx.shadowColor = `hsl(${f.hue}, 90%, 70%)`;
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.roundRect(-f.w / 2, -f.h / 2, f.w, f.h, 4);
+    ctx.fill();
+    ctx.restore();
+  });
+
+  if (fragmentL?.done) fragmentL = null;
+  if (fragmentR?.done) { fragmentR = null; spawnBrick(); }
+}
+
+function drawSplitCrack() {
+  if (!splitCrack) return;
+  splitCrack.progress += 0.15;
+  if (splitCrack.progress >= 1) { splitCrack = null; return; }
+
+  ctx.save();
+  ctx.strokeStyle = `rgba(255,255,255,${1 - splitCrack.progress})`;
+  ctx.lineWidth = 2;
+  ctx.shadowColor = 'white';
+  ctx.shadowBlur = 8;
+  ctx.beginPath();
+  ctx.moveTo(splitCrack.x, splitCrack.y);
+  ctx.lineTo(splitCrack.x, splitCrack.y + BRICK_H * splitCrack.progress);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawDeathBricks() {
+  deathBricks.forEach(b => {
+    b.x += b.vx; b.y += b.vy; b.vy += 0.4; b.alpha -= 0.025;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, b.alpha);
+    ctx.fillStyle = `hsl(${b.hue}, 80%, 55%)`;
+    ctx.beginPath();
+    ctx.roundRect(b.x, b.y, b.w, b.h, 4);
+    ctx.fill();
+    ctx.restore();
+  });
+}
+
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.alpha);
+    ctx.fillStyle = `hsl(${p.hue}, 90%, 65%)`;
+    ctx.shadowColor = `hsl(${p.hue}, 100%, 75%)`;
+    ctx.shadowBlur = 5;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  });
+  crownParticles.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.alpha);
+    ctx.fillStyle = `hsl(45,100%,70%)`;
+    ctx.shadowColor = 'gold';
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  });
+  comboShards.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.alpha);
+    ctx.fillStyle = 'hsl(45,100%,70%)';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.fillText(p.text, p.x, p.y);
+    ctx.restore();
+  });
+}
+
+function drawHUD() {
+  // score
+  const nearBest = bestScore > 0 && score >= bestScore - 10 && score < bestScore;
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath();
+  ctx.roundRect(W / 2 - 60, 8, 120, 38, 12);
+  ctx.fill();
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 24px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(score, W / 2, 34);
+
+  if (nearBest) {
+    ctx.fillStyle = 'hsl(45,100%,70%)';
+    ctx.font = '11px sans-serif';
+    ctx.fillText(`+${bestScore - score} from best`, W / 2, 50);
+  }
+
+  // best
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '11px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('BEST ' + (bestScore || 0), 10, 22);
+
+  // combo
+  if (combo > 0) {
+    const mult = COMBO_STEPS[Math.min(comboIdx, COMBO_STEPS.length - 1)];
+    ctx.fillStyle = 'hsl(45,100%,70%)';
+    ctx.font = 'bold 18px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText('×' + mult, W - 10, 22);
+    ctx.font = '11px sans-serif';
+    ctx.fillStyle = 'rgba(255,220,100,0.7)';
+    ctx.fillText('streak ' + combo, W - 10, 37);
+  }
+
+  // avg split
+  if (totalSplits > 0) {
+    const avg = (splitSum / totalSplits * 100).toFixed(1);
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('AVG SPLIT: ' + avg + '%', 10, H - 90);
+  }
+
+  // tower height display
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '11px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(towerLeft.height, W / 4, H - 65);
+  ctx.fillText(towerRight.height, W * 3 / 4, H - 65);
+
+  ctx.restore();
+}
+
+function drawPhaseFlash(label) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(255,200,80,0.18)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'hsl(45,100%,75%)';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('PHASE UNLOCKED', W / 2, H / 2 - 14);
+  ctx.font = '14px sans-serif';
+  ctx.fillStyle = 'rgba(255,220,150,0.85)';
+  ctx.fillText(label, W / 2, H / 2 + 12);
+  ctx.restore();
+}
+
+// ─── SCREENS ────────────────────────────────────────────────────────────────
+let phaseFlashTimer = 0, phaseFlashLabel = '';
+
+function checkPhases() {
+  PHASE_MILESTONES.forEach(m => {
+    if (score >= m && !phaseShown[m]) {
+      phaseShown[m] = true;
+      phaseFlashTimer = 60;
+      const labels = { 25: 'Random Widths — equal screen ≠ safe tap', 50: 'Skewed Bricks — watch the entry angle', 100: 'Ghost Bricks — time it blind' };
+      phaseFlashLabel = labels[m] || 'New Challenge Unlocked';
+    }
+  });
+}
+
+function drawStart() {
+  ctx.save();
+  // title
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 38px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.shadowColor = 'rgba(0,0,0,0.5)';
+  ctx.shadowBlur = 12;
+  ctx.fillText('DUSK DIVIDE', W / 2, H * 0.28);
+
+  ctx.font = '14px sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fillText('Tap to split the falling brick', W / 2, H * 0.38);
+  ctx.fillText('Keep both towers balanced', W / 2, H * 0.42);
+
+  if (challengeScore > 0) {
+    ctx.fillStyle = 'hsl(45,100%,75%)';
+    ctx.font = 'bold 15px sans-serif';
+    ctx.fillText(`Someone scored ${challengeScore} with ${challengeSplits} perfect splits.`, W / 2, H * 0.52);
+    ctx.fillText('Can you beat it?', W / 2, H * 0.57);
+  }
+
+  // play button
+  ctx.fillStyle = 'hsl(35,90%,55%)';
+  ctx.shadowColor = 'hsl(35,100%,60%)';
+  ctx.shadowBlur = 20;
+  ctx.beginPath();
+  ctx.roundRect(W / 2 - 90, H * 0.65, 180, 52, 14);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.shadowBlur = 0;
+  ctx.fillText('PLAY', W / 2, H * 0.65 + 34);
+
+  ctx.restore();
+}
+
+function drawGameOver() {
+  const t = deathTimer;
+  if (t < 400) return;
+
+  const alpha = Math.min(1, (t - 400) / 300);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // score bounce in
+  const bounce = t < 700 ? Math.sin((t - 400) / 300 * Math.PI) * 20 : 0;
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 14px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('YOUR SCORE', W / 2, H * 0.28 + bounce);
+  ctx.font = 'bold 64px sans-serif';
+  ctx.fillStyle = 'hsl(45,100%,75%)';
+  ctx.fillText(score, W / 2, H * 0.38 + bounce);
+  ctx.font = '14px sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.65)';
+  ctx.fillText('BEST: ' + bestScore, W / 2, H * 0.44 + bounce);
+
+  // stats
+  ctx.font = '13px sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.fillText('PERFECT SPLITS: ' + perfectSplits, W / 2, H * 0.52);
+  ctx.fillText('MAX COMBO: ×' + COMBO_STEPS[Math.min(comboIdx, COMBO_STEPS.length - 1)], W / 2, H * 0.57);
+  const avg = totalSplits > 0 ? (splitSum / totalSplits * 100).toFixed(1) : '0.0';
+  ctx.fillText('AVG SPLIT: ' + avg + '%', W / 2, H * 0.62);
+
+  // play again button (appears at t=800)
+  if (t >= 800) {
+    const btnAlpha = Math.min(1, (t - 800) / 200);
+    ctx.globalAlpha = alpha * btnAlpha;
+    ctx.fillStyle = 'hsl(35,90%,55%)';
+    ctx.shadowColor = 'hsl(35,100%,60%)';
+    ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.roundRect(W / 2 - 110, H * 0.68, 220, 54, 14);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.shadowBlur = 0;
+    ctx.fillText('PLAY AGAIN', W / 2, H * 0.68 + 34);
+
+    // share buttons
+    ctx.globalAlpha = alpha * btnAlpha * 0.8;
+    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+    ctx.beginPath();
+    ctx.roundRect(W / 2 - 110, H * 0.78, 105, 38, 10);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.roundRect(W / 2 + 5, H * 0.78, 105, 38, 10);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = '13px sans-serif';
+    ctx.fillText('Share', W / 2 - 57, H * 0.78 + 25);
+    ctx.fillText('Challenge', W / 2 + 57, H * 0.78 + 25);
+
+    // auto-restart
+    if (autoRestartTimer > 0) {
+      ctx.globalAlpha = alpha * 0.45;
+      ctx.fillStyle = '#fff';
+      ctx.font = '12px sans-serif';
+      ctx.fillText('Auto-restart in ' + Math.ceil(autoRestartTimer / 60) + '...', W / 2, H * 0.93);
+    }
+  }
+
+  ctx.restore();
+}
+
+// ─── INPUT ───────────────────────────────────────────────────────────────────
+let playAgainReady = false;
+
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const px = (e.clientX - rect.left);
+  const py = (e.clientY - rect.top);
+
+  if (state === 'start') {
+    state = 'playing';
+    initGame();
+    return;
+  }
+
+  if (state === 'gameover') {
+    if (!playAgainReady) return;
+
+    // Check share buttons
+    const shareL = { x: W / 2 - 110, y: H * 0.78, w: 105, h: 38 };
+    const shareR = { x: W / 2 + 5, y: H * 0.78, w: 105, h: 38 };
+
+    if (px >= shareL.x && px <= shareL.x + shareL.w && py >= shareL.y && py <= shareL.y + shareL.h) {
+      doShare();
+      return;
+    }
+    if (px >= shareR.x && px <= shareR.x + shareR.w && py >= shareR.y && py <= shareR.y + shareR.h) {
+      doChallenge();
+      return;
+    }
+
+    // Play again
+    playAgainReady = false;
+    setTimeout(() => {
+      state = 'playing';
+      initGame();
+    }, 800);
+    return;
+  }
+
+  if (state === 'playing' && brick && brick.active) {
+    doSplit();
+  }
+});
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    if (state === 'start') { state = 'playing'; initGame(); return; }
+    if (state === 'gameover' && playAgainReady) {
+      playAgainReady = false;
+      setTimeout(() => { state = 'playing'; initGame(); }, 800);
+      return;
+    }
+    if (state === 'playing' && brick && brick.active) doSplit();
+  }
+});
+
+// ─── SHARE ────────────────────────────────────────────────────────────────────
+function doShare() {
+  const url = location.origin + location.pathname;
+  const text = `I scored ${score} on Dusk Divide with ${perfectSplits} perfect splits! Can you match my balance?`;
+  if (navigator.share) {
+    navigator.share({ title: 'Dusk Divide', text, url }).catch(() => {});
+  } else {
+    navigator.clipboard?.writeText(text + '\n' + url).then(() => alert('Score copied to clipboard!')).catch(() => {});
+  }
+}
+
+function doChallenge() {
+  const url = `${location.origin}${location.pathname}?challenge=${score}&splits=${perfectSplits}&combo=${COMBO_STEPS[Math.min(comboIdx, COMBO_STEPS.length-1)]}`;
+  if (navigator.share) {
+    navigator.share({ title: 'Dusk Divide Challenge', text: `Beat my Dusk Divide score of ${score}!`, url }).catch(() => {});
+  } else {
+    navigator.clipboard?.writeText(url).then(() => alert('Challenge link copied!')).catch(() => {});
+  }
+}
+
+// ─── MAIN LOOP ────────────────────────────────────────────────────────────────
+function update() {
+  if (state === 'playing' && brick && brick.active) {
+    brick.y += brick.speed;
+    // fell off screen without being tapped? treat as missed split
+    if (brick.y > H) {
+      // auto-split at center (punishment: tiny contribution to both)
+      doSplit();
+    }
+  }
+
+  if (state === 'gameover') {
+    deathTimer += 16.67;
+    if (deathTimer >= 800 && !playAgainReady) playAgainReady = true;
+    autoRestartTimer = Math.max(0, 5 * 60 - (deathTimer - 800) / 16.67);
+    if (autoRestartTimer <= 0 && playAgainReady) {
+      playAgainReady = false;
+      state = 'playing';
+      initGame();
+    }
+  }
+
+  if (state === 'playing') checkPhases();
+  if (phaseFlashTimer > 0) phaseFlashTimer--;
+  updateParticles();
+
+  // screen shake
+  if (shakeFrames > 0) shakeFrames--;
+}
+
+function draw() {
+  ctx.save();
+  // screen shake
+  if (shakeFrames > 0) {
+    const sx = (Math.random() - 0.5) * shakeMag;
+    const sy = (Math.random() - 0.5) * shakeMag;
+    ctx.translate(sx, sy);
+    if (shakeFrames <= 1) shakeMag = 0;
+  }
+
+  drawSky();
+
+  if (state === 'start') {
+    drawStart();
+  } else {
+    drawTower('left');
+    drawTower('right');
+    drawBalanceBeam();
+    drawBrick();
+    drawSplitCrack();
+    drawFragments();
+    drawDeathBricks();
+    drawParticles();
+    drawHUD();
+    if (phaseFlashTimer > 0) drawPhaseFlash(phaseFlashLabel);
+    // split flash
+    if (splitFlash > 0) {
+      splitFlash--;
+      ctx.fillStyle = `rgba(255,240,200,${splitFlash * 0.25})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+    if (state === 'gameover') drawGameOver();
+  }
+
+  ctx.restore();
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ─── INIT ─────────────────────────────────────────────────────────────────────
+bestScore = parseInt(localStorage.getItem('duskDivide_best')) || 0;
+skyT = 0;
+loop();
+</script>
+</body>
+</html>
